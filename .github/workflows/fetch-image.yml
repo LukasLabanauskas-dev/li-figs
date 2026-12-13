@@ -1,0 +1,60 @@
+name: fetch-image
+# Copies an image from the image generator's storage into this repo so it has a stable address.
+# A request is a small JSON file pushed to requests/: {"url": "https://cdn.openart.ai/...", "out": "figs/YYYY-MM-DD/name"}
+# Result: <out>.jpg (full, up to 2048 px) and <out>-preview.jpg (1000 px, under 250 KB).
+on:
+  push:
+    branches: [main]
+    paths: ['requests/*.json']
+permissions:
+  contents: write
+concurrency:
+  group: fetch-image
+  cancel-in-progress: false
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install --quiet pillow
+      - name: Fetch and resize
+        run: |
+          python3 - <<'PY'
+          import glob, io, json, os, re, urllib.request
+          from PIL import Image
+          for f in sorted(glob.glob('requests/*.json')):
+              status = 'ok'
+              try:
+                  r = json.load(open(f))
+                  url, out = r['url'], r['out']
+                  if not re.fullmatch(r'https://cdn\.openart\.ai/[A-Za-z0-9_\-./%]+\.(png|jpg|jpeg|webp)', url):
+                      raise ValueError('address not allowed')
+                  if not re.fullmatch(r'figs/\d{4}-\d{2}-\d{2}/[a-z0-9][a-z0-9\-]{0,80}', out):
+                      raise ValueError('output path not allowed')
+                  req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+                  data = urllib.request.urlopen(req, timeout=60).read(30_000_000)
+                  im = Image.open(io.BytesIO(data)).convert('RGB')
+                  os.makedirs(os.path.dirname(out), exist_ok=True)
+                  full = im.copy(); full.thumbnail((2048, 2048)); full.save(out + '.jpg', quality=90, optimize=True)
+                  q = 78
+                  while True:
+                      prev = im.copy(); prev.thumbnail((1000, 1000))
+                      buf = io.BytesIO(); prev.save(buf, 'JPEG', quality=q, optimize=True)
+                      if buf.tell() < 240_000 or q <= 40: break
+                      q -= 8
+                  open(out + '-preview.jpg', 'wb').write(buf.getvalue())
+              except Exception as e:
+                  status = 'failed: ' + str(e)[:200]
+              os.makedirs('requests/done', exist_ok=True)
+              json.dump({'request': os.path.basename(f), 'status': status}, open('requests/done/' + os.path.basename(f), 'w'))
+              os.remove(f)
+              print(f, status)
+          PY
+      - name: Commit
+        run: |
+          git config user.name "li-figs fetch"
+          git config user.email "283509675+LukasLabanauskas-dev@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "fetch-image: add requested images"
+          git pull --rebase -q origin main
+          git push -q origin HEAD:main
